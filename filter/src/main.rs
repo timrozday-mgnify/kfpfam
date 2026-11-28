@@ -362,6 +362,179 @@ fn confident_score(lo: &[f32], tmm: &[f32], a: usize, cols: usize, f: &[u8], d: 
     (g + 2.0 * t, s0, s1)
 }
 
+/// Transition types, HMMER's order (FILTER_VITERBI's file: log2, 7 floats a column, out of that column's node).
+const MM: usize = 0;
+const MI: usize = 1;
+const MD: usize = 2;
+const IM: usize = 3;
+const II: usize = 4;
+const DM: usize = 5;
+const DD: usize = 6;
+
+/// Scratch rows and backpointers for viterbi_path, reused across a thread's pairs.
+#[derive(Default)]
+struct VitBuf {
+    rows: Vec<f32>, // six rows (last and this: M, I, D), each w + 2 wide with a sentinel either end
+    bp: Vec<u8>,
+    path: Vec<(u32, u32)>,
+    cells: u64, // band cells computed, summed over calls
+}
+
+/// The model's profile again, residue-major per model (lot[21 a + r cols + c]), so a row of the band reads
+/// consecutive floats; and the transitions type-major (trt[t total + a + c]).
+struct Plan7 {
+    lot: Vec<f32>,
+    trt: Vec<f32>,
+    total: usize,
+}
+impl Plan7 {
+    fn new(pf: &Pfam, path: &str) -> Plan7 {
+        let total = *pf.offs.last().unwrap() as usize;
+        let b = fs::read(path).unwrap();
+        let tr: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(tr.len(), 7 * total, "FILTER_VITERBI: 7 floats a column");
+        let mut trt = vec![0f32; 7 * total];
+        for c in 0..total {
+            for t in 0..7 {
+                trt[t * total + c] = tr[c * 7 + t];
+            }
+        }
+        let mut lot = vec![0f32; 21 * total];
+        for m in 0..pf.models() {
+            let (a, cols) = (pf.offs[m] as usize, (pf.offs[m + 1] - pf.offs[m]) as usize);
+            for c in 0..cols {
+                for r in 0..21 {
+                    lot[21 * a + r * cols + c] = pf.lo[(a + c) * 21 + r];
+                }
+            }
+        }
+        Plan7 { lot, trt, total }
+    }
+}
+
+/// HMMER's Plan7 local Viterbi with the model's own transitions, in the band of diagonals d_lo..=d_hi (column -
+/// residue, 0-based): begin at any match state for nothing (the caller adds HMMER's entry cost), insert emissions score
+/// 0, end at any match state. Returns the best path's bits and its first and last residue (1-based); buf.path is then
+/// its matched (column, residue) pairs, 0-based, in order. Each row is three passes over contiguous slices (match and
+/// insert states from the last row, then deletes along the row), so the first two vectorise.
+fn viterbi_path(p7: &Plan7, a: usize, cols: usize, f: &[u8], d_lo: i64, d_hi: i64, buf: &mut VitBuf) -> (f32, u32, u32) {
+    const NEG: f32 = -1e30;
+    buf.path.clear();
+    let w = (d_hi - d_lo + 1) as usize;
+    let (i0, i1) = ((-d_hi).max(0), (f.len() as i64 - 1).min(cols as i64 - 1 - d_lo));
+    if i0 > i1 || w == 0 {
+        return (0.0, 0, 0);
+    }
+    let (i0, i1) = (i0 as usize, i1 as usize);
+    let n = w + 2;
+    buf.rows.clear();
+    buf.rows.resize(6 * n, NEG);
+    buf.bp.clear();
+    buf.bp.resize((i1 - i0 + 1) * w, 0);
+    buf.cells += ((i1 - i0 + 1) * w) as u64;
+    let tot = p7.total;
+    let tr = |ty: usize| &p7.trt[ty * tot + a..ty * tot + a + cols]; // [c - 1]: out of model column c (1-based)
+    let (t_mm, t_im, t_dm, t_mi, t_ii, t_md, t_dd) = (tr(MM), tr(IM), tr(DM), tr(MI), tr(II), tr(MD), tr(DD));
+    let lot = &p7.lot[21 * a..21 * a + 21 * cols];
+    let (mut best, mut at) = (NEG, (0usize, 0usize));
+    for i in i0..=i1 {
+        let (lo_half, hi_half) = buf.rows.split_at_mut(3 * n);
+        let (pr, cr) = if (i - i0) % 2 == 0 { (&*hi_half, lo_half) } else { (&*lo_half, hi_half) };
+        let (pm, pi, pd) = (&pr[..n], &pr[n..2 * n], &pr[2 * n..]);
+        let (cm, rest) = cr.split_at_mut(n);
+        let (ci, cd) = rest.split_at_mut(n);
+        cm.fill(NEG);
+        ci.fill(NEG);
+        cd.fill(NEG);
+        let row = &mut buf.bp[(i - i0) * w..(i - i0 + 1) * w];
+        let c0 = i as i64 + d_lo + 1; // column (1-based) of band cell 0
+        let k_lo = (1 - c0).max(0) as usize;
+        let k_hi = (cols as i64 - c0).min(w as i64 - 1) as usize;
+        let e = &lot[f[i] as usize * cols..(f[i] as usize + 1) * cols];
+        let col = |k: usize| (c0 + k as i64) as usize;
+        // match: from last row's cell k (column c - 1), or a begin
+        let mut k = k_lo;
+        if col(k) == 1 {
+            cm[k + 1] = e[0];
+            row[k] = 0;
+            k += 1;
+        }
+        if k <= k_hi {
+            let (len, c) = (k_hi - k + 1, col(k));
+            let (pm_, pi_, pd_) = (&pm[k + 1..k + 1 + len], &pi[k + 1..k + 1 + len], &pd[k + 1..k + 1 + len]);
+            let (tmm, tim, tdm) = (&t_mm[c - 2..c - 2 + len], &t_im[c - 2..c - 2 + len], &t_dm[c - 2..c - 2 + len]);
+            let (ee, out, bp) = (&e[c - 1..c - 1 + len], &mut cm[k + 1..k + 1 + len], &mut row[k..k + len]);
+            for j in 0..len {
+                let (s1, s2, s3) = (pm_[j] + tmm[j], pi_[j] + tim[j], pd_[j] + tdm[j]);
+                let v12 = if s2 > s1 { s2 } else { s1 };
+                let b12 = if s2 > s1 { 2u8 } else { 1 };
+                let v = if s3 > v12 { s3 } else { v12 };
+                let b = if s3 > v12 { 3u8 } else { b12 };
+                let pos = v > 0.0;
+                out[j] = if pos { v } else { 0.0 } + ee[j];
+                bp[j] = if pos { b } else { 0 };
+            }
+        }
+        // insert after column c (not the last): last row's cell k + 1 (column c)
+        let k_ins = if col(k_hi) == cols { k_hi as i64 - 1 } else { k_hi as i64 };
+        if k_ins >= k_lo as i64 {
+            let (k, len) = (k_lo, (k_ins - k_lo as i64 + 1) as usize);
+            let c = col(k);
+            let (pm_, pi_) = (&pm[k + 2..k + 2 + len], &pi[k + 2..k + 2 + len]);
+            let (tmi, tii) = (&t_mi[c - 1..c - 1 + len], &t_ii[c - 1..c - 1 + len]);
+            let (out, bp) = (&mut ci[k + 1..k + 1 + len], &mut row[k..k + len]);
+            for j in 0..len {
+                let (y0, y1) = (pm_[j] + tmi[j], pi_[j] + tii[j]);
+                out[j] = if y1 > y0 { y1 } else { y0 };
+                bp[j] |= if y1 > y0 { 4 } else { 0 };
+            }
+        }
+        // delete: this row's cell k - 1 (column c - 1)
+        for k in k_lo.max(if col(k_lo) == 1 { k_lo + 1 } else { k_lo })..=k_hi {
+            let c = col(k);
+            let (y0, y1) = (cm[k] + t_md[c - 2], cd[k] + t_dd[c - 2]);
+            cd[k + 1] = if y1 > y0 { y1 } else { y0 };
+            row[k] |= if y1 > y0 { 8 } else { 0 };
+        }
+        for k in k_lo..=k_hi {
+            if cm[k + 1] > best {
+                (best, at) = (cm[k + 1], (i, k));
+            }
+        }
+    }
+    if best <= 0.0 {
+        return (0.0, 0, 0);
+    }
+    // traceback: 0 M, 1 I, 2 D
+    let (mut i, mut k, mut st) = (at.0, at.1, 0u8);
+    loop {
+        let bits = buf.bp[(i - i0) * w + k];
+        match st {
+            0 => {
+                buf.path.push(((i as i64 + d_lo + k as i64) as u32, i as u32));
+                let from = bits & 3;
+                if from == 0 || i == i0 {
+                    break;
+                }
+                i -= 1;
+                st = from - 1;
+            }
+            1 => {
+                st = if bits & 4 != 0 { 1 } else { 0 };
+                i -= 1;
+                k += 1;
+            }
+            _ => {
+                st = if bits & 8 != 0 { 2 } else { 0 };
+                k -= 1;
+            }
+        }
+    }
+    buf.path.reverse();
+    let (first, last) = (buf.path[0].1, buf.path[buf.path.len() - 1].1);
+    (best, first + 1, last + 1)
+}
+
 /// What the gapped bound needs of a SIMD register: LANES signed bytes.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 trait Bytes: Copy {
@@ -1511,6 +1684,15 @@ fn join_with<const PER_ORF: bool>(pf: &Pfam, ti: &TileIndex, path: &str, bar: f3
     // confident (1/0), its confident score (gapped + 2 x the transitions under its alignment's columns), first and last
     // residue and diagonal as FILTER_SPAN's. A pair at or above its model's cut is an obvious hit a caller may take
     // without HMMER; a pair whose gapped score is under the cut is not rescored (its last four columns are 0).
+    // FILTER_VITERBI=path (log2 transitions, 7 floats a column in HMMER's order MM MI MD IM II DM DD): every written
+    // pair gets four more columns, viterbi_path's bits, first and last residue, and its alignment as runs of matched
+    // columns and residues on one diagonal, "column,residue,length;..." (0-based), in a band of the pair's diagonals at
+    // the bar +- FILTER_VBAND (15). For callers that decide without HMMER from a calibrated score.
+    let plan7: Option<Plan7> = std::env::var("FILTER_VITERBI").ok().map(|p| Plan7::new(pf, &p));
+    let vband: i64 = std::env::var("FILTER_VBAND").map_or(15, |v| v.parse().unwrap());
+    // FILTER_VHULL=D: only the pair's diagonals within D of its best gapped score's diagonal widen the band (scattered
+    // seeds of repeats made it about 70 diagonals wide on average); unset, all of them
+    let vhull: i64 = std::env::var("FILTER_VHULL").map_or(i64::MAX / 4, |v| v.parse().unwrap());
     let confident: Option<(Vec<f32>, Vec<f32>)> = std::env::var("FILTER_CONFIDENT").ok().map(|p| {
         let cut: Vec<f32> = fs::read_to_string(p).unwrap().lines().map(|l| l.trim().parse::<f32>().unwrap()).collect();
         assert_eq!(cut.len(), pf.models(), "FILTER_CONFIDENT must hold a line per model");
@@ -1534,6 +1716,7 @@ fn join_with<const PER_ORF: bool>(pf: &Pfam, ti: &TileIndex, path: &str, bar: f3
     let bounded = AtomicU64::new(0); // pairs the bound lets through to the f32 score
     let (engine, score4) = scorer4();
     let (hits, survivors, pairs_n) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let vit_cells = AtomicU64::new(0); // FILTER_VITERBI's band cells
     let (surv_ns, unique, gap_ns) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)); // surv: sort, dedupe and exact diagonals
     let (mut t_post, mut t_join) = (0.0f64, 0.0f64);
     // FILTER_BINARY=1: per block its ORFs, residues and bytes of pairs (u64), then the pairs, (ORF in the block, model) as
@@ -1698,13 +1881,21 @@ fn join_with<const PER_ORF: bool>(pf: &Pfam, ti: &TileIndex, path: &str, bar: f3
                 }
                 surv_ns.fetch_add(ts.elapsed().as_nanos() as u64, Relaxed);
                 let ts = Instant::now();
-                // FILTER_TRANS: the hull of each pair's diagonals at the bar (consecutive in res), the Viterbi's band
+                // FILTER_VITERBI: the hull of each pair's diagonals at the bar (consecutive in res), the Viterbi's band
+                let mut hull: std::collections::HashMap<(u32, u32), (i64, i64)> = Default::default();
+                if plan7.is_some() {
+                    for &(o, m, _, d) in &res {
+                        let e = hull.entry((o, m)).or_insert((d, d));
+                        *e = (e.0.min(d), e.1.max(d));
+                    }
+                }
+                let mut vb = VitBuf::default();
                 use std::io::Write;
                 let (mut text, mut n) = (Vec::<u8>::new(), 0u64);
                 // a pair's diagonals come one after the other, and it is written once, with its best scores and the
                 // diagonal of its best gapped score
                 let mut pending: Option<(u32, u32, f32, f32, i64)> = None;
-                let write = |text: &mut Vec<u8>, pair: Option<(u32, u32, f32, f32, i64)>| {
+                let mut write = |text: &mut Vec<u8>, pair: Option<(u32, u32, f32, f32, i64)>| {
                     if let Some((o, m, d, g, diag)) = pair {
                         if binary {
                             text.extend_from_slice(&o.to_le_bytes());
@@ -1712,26 +1903,54 @@ fn join_with<const PER_ORF: bool>(pf: &Pfam, ti: &TileIndex, path: &str, bar: f3
                             return;
                         }
                         let name = orfs.name(o as usize);
-                        if with_span || confident.is_some() {
-                            let (f, a) = (chunk[o as usize], pf.offs[m as usize] as usize);
-                            let cols = pf.offs[m as usize + 1] as usize - a;
-                            let w = band.unwrap_or((f.len() + cols) as i64);
-                            let Some((cut, tmm)) = &confident else {
-                                let (_, s0, s1) = band_span(&pf.lo, a, cols, f, diag, w);
-                                writeln!(text, "{name}\t{m}\t{d:.2}\t{g:.2}\t{s0}\t{s1}\t{diag}").unwrap();
-                                return;
-                            };
-                            // the confident score: gapped plus twice the match-to-match transitions (log2) of the
-                            // columns the alignment spans; never above gapped, so a pair under the cut skips the span
+                        let (f, a) = (chunk[o as usize], pf.offs[m as usize] as usize);
+                        let cols = pf.offs[m as usize + 1] as usize - a;
+                        let w = band.unwrap_or((f.len() + cols) as i64);
+                        // confident mode: (confident, score, first and last residue); the score never exceeds gapped,
+                        // so a pair under the cut by gapped alone is not rescored
+                        let conf = confident.as_ref().map(|(cut, tmm)| {
                             if g < cut[m as usize] {
-                                writeln!(text, "{name}\t{m}\t{d:.2}\t{g:.2}\t0\t0\t0\t0\t0").unwrap();
-                                return;
+                                return (false, 0.0, 0, 0);
                             }
                             let (sc, s0, s1) = confident_score(&pf.lo, tmm, a, cols, f, diag, w, g);
-                            let ok = (sc >= cut[m as usize]) as u8;
-                            writeln!(text, "{name}\t{m}\t{d:.2}\t{g:.2}\t{ok}\t{sc:.2}\t{s0}\t{s1}\t{diag}").unwrap();
+                            (sc >= cut[m as usize], sc, s0, s1)
+                        });
+                        // the Viterbi, for every pair but a confident one (already called)
+                        let mut vit = String::new();
+                        if let Some(p7) = plan7.as_ref().filter(|_| !conf.is_some_and(|c| c.0)) {
+                            let (h0, h1) = hull.get(&(o, m)).copied().unwrap_or((diag, diag));
+                            let (h0, h1) = (h0.max(diag - vhull), h1.min(diag + vhull));
+                            let (v, v0, v1) = viterbi_path(p7, a, cols, f, h0.min(diag) - vband, h1.max(diag) + vband, &mut vb);
+                            use std::fmt::Write as _;
+                            write!(vit, "\t{v:.2}\t{v0}\t{v1}\t").unwrap();
+                            let mut run: Option<(u32, u32, u32)> = None;
+                            for &(c, r) in &vb.path {
+                                match &mut run {
+                                    Some((c0, r0, len)) if *c0 + *len == c && *r0 + *len == r => *len += 1,
+                                    _ => {
+                                        if let Some((c0, r0, len)) = run.replace((c, r, 1)) {
+                                            write!(vit, "{c0},{r0},{len};").unwrap();
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((c0, r0, len)) = run {
+                                write!(vit, "{c0},{r0},{len}").unwrap();
+                            }
+                        } else if plan7.is_some() {
+                            vit.push_str("\t0\t0\t0\t");
+                        }
+                        if let Some((ok, sc, s0, s1)) = conf {
+                            if sc == 0.0 && !ok {
+                                writeln!(text, "{name}\t{m}\t{d:.2}\t{g:.2}\t0\t0\t0\t0\t0{vit}").unwrap();
+                            } else {
+                                writeln!(text, "{name}\t{m}\t{d:.2}\t{g:.2}\t{}\t{sc:.2}\t{s0}\t{s1}\t{diag}{vit}", ok as u8).unwrap();
+                            }
+                        } else if with_span {
+                            let (_, s0, s1) = band_span(&pf.lo, a, cols, f, diag, w);
+                            writeln!(text, "{name}\t{m}\t{d:.2}\t{g:.2}\t{s0}\t{s1}\t{diag}{vit}").unwrap();
                         } else {
-                            writeln!(text, "{name}\t{m}\t{d:.2}\t{g:.2}").unwrap();
+                            writeln!(text, "{name}\t{m}\t{d:.2}\t{g:.2}{vit}").unwrap();
                         }
                     }
                 };
@@ -1787,6 +2006,7 @@ fn join_with<const PER_ORF: bool>(pf: &Pfam, ti: &TileIndex, path: &str, bar: f3
                 write(&mut text, pending);
                 bounded.fetch_add(n, Relaxed);
                 pairs_n.fetch_add(res.len() as u64, Relaxed);
+                vit_cells.fetch_add(vb.cells, Relaxed);
                 gap_ns.fetch_add(ts.elapsed().as_nanos() as u64, Relaxed);
                 (text, work)
             })
@@ -1818,9 +2038,10 @@ fn join_with<const PER_ORF: bool>(pf: &Pfam, ti: &TileIndex, path: &str, bar: f3
     let join_s = t_join * threads - gap_s; // the survivor stage is part of it, and so is waiting for the last tile
     eprintln!(
         "{engine}: {} ORFs, {:.1}s wall on {threads} threads, {:.0} core-s; postings {:.1} s wall, join {:.1} core-s, gapped {:.1} core-s; \
-         {} hits, {:.1} ns per hit (join core time), {} survivors ({:.4}), {} unique diagonals, survivor stage {:.1} core-s, {} pairs, {} scored gapped",
+         {} hits, {:.1} ns per hit (join core time), {} survivors ({:.4}), {} unique diagonals, survivor stage {:.1} core-s, {} pairs, {} scored gapped, {} Viterbi cells",
         n_orfs, wall, wall * threads, t_post, join_s, gap_s,
-        h as u64, join_s * 1e9 / h.max(1.0), survivors.load(Relaxed), survivors.load(Relaxed) as f64 / h.max(1.0), unique.load(Relaxed), surv_s, pairs_n.load(Relaxed), bounded.load(Relaxed)
+        h as u64, join_s * 1e9 / h.max(1.0), survivors.load(Relaxed), survivors.load(Relaxed) as f64 / h.max(1.0), unique.load(Relaxed), surv_s, pairs_n.load(Relaxed), bounded.load(Relaxed),
+        vit_cells.load(Relaxed)
     );
 }
 
@@ -2413,6 +2634,75 @@ mod tests {
         let (s, s0, s1) = confident_score(&lo, &tmm, 0, n, &f, -10, 8, g);
         assert_eq!((s0, s1), (11, 70));
         assert!((s - (g - 20.0)).abs() < 1e-4, "{s} {g}");
+    }
+
+    #[test]
+    fn viterbi_path_matches_a_plain_plan7_viterbi() {
+        let mut x = 0x9E3779B97F4A7C15u64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for _ in 0..200 {
+            let cols = 5 + rnd(60) as usize;
+            let lo: Vec<f32> = (0..cols * 21).map(|_| rnd(120) as f32 / 10.0 - 7.0).collect();
+            let tr: Vec<f32> = (0..cols * 7).map(|_| -(rnd(60) as f32) / 10.0).collect();
+            let f: Vec<u8> = (0..3 + rnd(70)).map(|_| rnd(21) as u8).collect();
+            let pf = Pfam { lo: lo.clone(), offs: vec![0, cols as u32] };
+            let dir = std::env::temp_dir().join(format!("kfpfam-vit-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let tp = dir.join("t.f32");
+            fs::write(&tp, bytes_of(&tr)).unwrap();
+            let p7 = Plan7::new(&pf, tp.to_str().unwrap());
+            fs::remove_dir_all(&dir).unwrap();
+            // plain: whole matrix, 1-based columns, t(c, ty) out of column c
+            let t = |c: usize, ty: usize| tr[(c - 1) * 7 + ty];
+            let neg = -1e30f32;
+            let (mut pm, mut pi, mut pd) = (vec![neg; cols + 1], vec![neg; cols + 1], vec![neg; cols + 1]);
+            let mut best = neg;
+            for &r in &f {
+                let (mut cm, mut ci, mut cd) = (vec![neg; cols + 1], vec![neg; cols + 1], vec![neg; cols + 1]);
+                for c in 1..=cols {
+                    let mut v = 0.0f32;
+                    if c >= 2 {
+                        v = v.max(pm[c - 1] + t(c - 1, MM)).max(pi[c - 1] + t(c - 1, IM)).max(pd[c - 1] + t(c - 1, DM));
+                    }
+                    cm[c] = v + lo[(c - 1) * 21 + r as usize];
+                    if c < cols {
+                        ci[c] = (pm[c] + t(c, MI)).max(pi[c] + t(c, II));
+                    }
+                    if c >= 2 {
+                        cd[c] = (cm[c - 1] + t(c - 1, MD)).max(cd[c - 1] + t(c - 1, DD));
+                    }
+                    best = best.max(cm[c]);
+                }
+                (pm, pi, pd) = (cm, ci, cd);
+            }
+            let mut vb = VitBuf::default();
+            let (v, v0, v1) = viterbi_path(&p7, 0, cols, &f, -(f.len() as i64), cols as i64, &mut vb);
+            assert!((v - best.max(0.0)).abs() < 1e-3, "{v} {best}");
+            if v > 0.0 {
+                let p = &vb.path;
+                assert!(p.windows(2).all(|q| q[1].0 > q[0].0 && q[1].1 > q[0].1), "{p:?}");
+                assert_eq!((p[0].1 + 1, p[p.len() - 1].1 + 1), (v0, v1));
+                // the path rescored from its moves (columns 1-based in t) is the score
+                let mut sc: f32 = p.iter().map(|&(c, r)| lo[c as usize * 21 + f[r as usize] as usize]).sum();
+                for q in p.windows(2) {
+                    let (c, dc, di) = (q[0].0 as usize + 1, (q[1].0 - q[0].0) as usize, (q[1].1 - q[0].1) as usize);
+                    assert!(dc == 1 || di == 1, "Plan7 has no delete-insert move: {q:?}");
+                    sc += if dc == 1 && di == 1 {
+                        t(c, MM)
+                    } else if di == 1 {
+                        t(c, MD) + (1..dc - 1).map(|j| t(c + j, DD)).sum::<f32>() + t(c + dc - 1, DM)
+                    } else {
+                        t(c, MI) + (di - 2) as f32 * t(c, II) + t(c, IM)
+                    };
+                }
+                assert!((sc - v).abs() < 1e-2, "{sc} {v}");
+            }
+        }
     }
 
     #[test]
