@@ -375,7 +375,7 @@ const DD: usize = 6;
 #[derive(Default)]
 struct VitBuf {
     rows: Vec<f32>, // six rows (last and this: M, I, D), each w + 2 wide with a sentinel either end
-    bp: Vec<u8>,
+    bp32: Vec<u32>, // viterbi_path's: bits 0-1 a match's source (0 begin, 1 M, 2 I, 3 D), bit 4 insert from insert, bit 8 delete from delete
     path: Vec<(u32, u32)>,
     cells: u64, // band cells computed, summed over calls
 }
@@ -386,7 +386,9 @@ struct Plan7 {
     lot: Vec<f32>,
     trt: Vec<f32>,
     total: usize,
+    sdd: Vec<f32>, // per model, the running sum of D -> D (sdd[a + c]: columns before c, 0-based), for the deletes' prefix max
 }
+
 impl Plan7 {
     fn new(pf: &Pfam, path: &str) -> Plan7 {
         let total = *pf.offs.last().unwrap() as usize;
@@ -408,20 +410,56 @@ impl Plan7 {
                 }
             }
         }
-        Plan7 { lot, trt, total }
+        let mut sdd = vec![0f32; total];
+        for m in 0..pf.models() {
+            let (a, cols) = (pf.offs[m] as usize, (pf.offs[m + 1] - pf.offs[m]) as usize);
+            let mut acc = 0f64;
+            for c in 0..cols {
+                sdd[a + c] = acc as f32;
+                acc += trt[DD * total + a + c] as f64;
+            }
+        }
+        Plan7 { lot, trt, total, sdd }
     }
 }
 
 /// HMMER's Plan7 local Viterbi with the model's own transitions, in the band of diagonals d_lo..=d_hi (column -
 /// residue, 0-based): begin at any match state for nothing (the caller adds HMMER's entry cost), insert emissions score
 /// 0, end at any match state. Returns the best path's bits and its first and last residue (1-based); buf.path is then
-/// its matched (column, residue) pairs, 0-based, in order. Each row is three passes over contiguous slices (match and
-/// insert states from the last row, then deletes along the row), so the first two vectorise.
-fn viterbi_path(p7: &Plan7, a: usize, cols: usize, f: &[u8], d_lo: i64, d_hi: i64, buf: &mut VitBuf) -> (f32, u32, u32) {
+/// its matched (column, residue) pairs, 0-based, in order. viterbi_score's passes in SIMD lanes, with a backpointer
+/// word a cell from the lanes' compares, then a scalar traceback.
+fn viterbi_path(p7: &Plan7, a: usize, cols: usize, f: &[u8], d_lo: i64, d_hi: i64, rows: (usize, usize), buf: &mut VitBuf) -> (f32, u32, u32) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is part of aarch64; the passes load and store inside the slices they are given
+    return unsafe { viterbi_path_v::<std::arch::aarch64::float32x4_t>(p7, a, cols, f, d_lo, d_hi, rows, buf) };
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        unsafe fn avx2(p7: &Plan7, a: usize, cols: usize, f: &[u8], d_lo: i64, d_hi: i64, rows: (usize, usize), buf: &mut VitBuf) -> (f32, u32, u32) {
+            viterbi_path_v::<std::arch::x86_64::__m256>(p7, a, cols, f, d_lo, d_hi, rows, buf)
+        }
+        // SAFETY: AVX2 is checked; SSE is part of x86_64
+        return unsafe {
+            if is_x86_feature_detected!("avx2") {
+                avx2(p7, a, cols, f, d_lo, d_hi, rows, buf)
+            } else {
+                viterbi_path_v::<std::arch::x86_64::__m128>(p7, a, cols, f, d_lo, d_hi, rows, buf)
+            }
+        };
+    }
+    #[allow(unreachable_code)]
+    unsafe {
+        viterbi_path_v::<F1>(p7, a, cols, f, d_lo, d_hi, rows, buf)
+    }
+}
+
+/// viterbi_path with V's lanes (F1: scalar, the reference the tests also check).
+#[inline(always)]
+unsafe fn viterbi_path_v<V: F32s>(p7: &Plan7, a: usize, cols: usize, f: &[u8], d_lo: i64, d_hi: i64, rows: (usize, usize), buf: &mut VitBuf) -> (f32, u32, u32) {
     const NEG: f32 = -1e30;
     buf.path.clear();
     let w = (d_hi - d_lo + 1) as usize;
-    let (i0, i1) = ((-d_hi).max(0), (f.len() as i64 - 1).min(cols as i64 - 1 - d_lo));
+    let (i0, i1) = ((-d_hi).max(rows.0 as i64), (f.len() as i64 - 1).min(cols as i64 - 1 - d_lo).min(rows.1.min(i64::MAX as usize) as i64));
     if i0 > i1 || w == 0 {
         return (0.0, 0, 0);
     }
@@ -429,13 +467,17 @@ fn viterbi_path(p7: &Plan7, a: usize, cols: usize, f: &[u8], d_lo: i64, d_hi: i6
     let n = w + 2;
     buf.rows.clear();
     buf.rows.resize(6 * n, NEG);
-    buf.bp.clear();
-    buf.bp.resize((i1 - i0 + 1) * w, 0);
+    buf.bp32.clear();
+    buf.bp32.resize((i1 - i0 + 1) * w, 0);
     buf.cells += ((i1 - i0 + 1) * w) as u64;
     let tot = p7.total;
-    let tr = |ty: usize| &p7.trt[ty * tot + a..ty * tot + a + cols]; // [c - 1]: out of model column c (1-based)
-    let (t_mm, t_im, t_dm, t_mi, t_ii, t_md, t_dd) = (tr(MM), tr(IM), tr(DM), tr(MI), tr(II), tr(MD), tr(DD));
+    let tr = |ty: usize| &p7.trt[ty * tot + a..ty * tot + a + cols];
+    let (t_mm, t_im, t_dm, t_mi, t_ii, t_md) = (tr(MM), tr(IM), tr(DM), tr(MI), tr(II), tr(MD));
     let lot = &p7.lot[21 * a..21 * a + 21 * cols];
+    let sdd = &p7.sdd[a..a + cols];
+    let bits = |x: u32| V::splat(f32::from_bits(x));
+    let (one, two, three, ins_bit, del_bit, zbits) = (bits(1), bits(2), bits(3), bits(16), bits(256), bits(0));
+    let zero = V::splat(0.0);
     let (mut best, mut at) = (NEG, (0usize, 0usize));
     for i in i0..=i1 {
         let (lo_half, hi_half) = buf.rows.split_at_mut(3 * n);
@@ -443,58 +485,112 @@ fn viterbi_path(p7: &Plan7, a: usize, cols: usize, f: &[u8], d_lo: i64, d_hi: i6
         let (pm, pi, pd) = (&pr[..n], &pr[n..2 * n], &pr[2 * n..]);
         let (cm, rest) = cr.split_at_mut(n);
         let (ci, cd) = rest.split_at_mut(n);
-        cm.fill(NEG);
-        ci.fill(NEG);
-        cd.fill(NEG);
-        let row = &mut buf.bp[(i - i0) * w..(i - i0 + 1) * w];
-        let c0 = i as i64 + d_lo + 1; // column (1-based) of band cell 0
+        let row = buf.bp32[(i - i0) * w..(i - i0 + 1) * w].as_mut_ptr() as *mut f32;
+        let c0 = i as i64 + d_lo + 1;
         let k_lo = (1 - c0).max(0) as usize;
         let k_hi = (cols as i64 - c0).min(w as i64 - 1) as usize;
+        if k_lo > k_hi {
+            cm.fill(NEG);
+            ci.fill(NEG);
+            cd.fill(NEG);
+            continue;
+        }
+        for x in [&mut *cm, &mut *ci, &mut *cd] {
+            x[1..k_lo + 1].fill(NEG);
+            x[k_hi + 2..n - 1].fill(NEG);
+        }
+        ci[k_hi + 1] = NEG;
+        cd[k_lo + 1] = NEG;
         let e = &lot[f[i] as usize * cols..(f[i] as usize + 1) * cols];
         let col = |k: usize| (c0 + k as i64) as usize;
-        // match: from last row's cell k (column c - 1), or a begin
         let mut k = k_lo;
         if col(k) == 1 {
             cm[k + 1] = e[0];
-            row[k] = 0;
+            *row.add(k) = f32::from_bits(0);
             k += 1;
         }
         if k <= k_hi {
             let (len, c) = (k_hi - k + 1, col(k));
-            let (pm_, pi_, pd_) = (&pm[k + 1..k + 1 + len], &pi[k + 1..k + 1 + len], &pd[k + 1..k + 1 + len]);
-            let (tmm, tim, tdm) = (&t_mm[c - 2..c - 2 + len], &t_im[c - 2..c - 2 + len], &t_dm[c - 2..c - 2 + len]);
-            let (ee, out, bp) = (&e[c - 1..c - 1 + len], &mut cm[k + 1..k + 1 + len], &mut row[k..k + len]);
-            for j in 0..len {
-                let (s1, s2, s3) = (pm_[j] + tmm[j], pi_[j] + tim[j], pd_[j] + tdm[j]);
-                let v12 = if s2 > s1 { s2 } else { s1 };
-                let b12 = if s2 > s1 { 2u8 } else { 1 };
-                let v = if s3 > v12 { s3 } else { v12 };
-                let b = if s3 > v12 { 3u8 } else { b12 };
-                let pos = v > 0.0;
-                out[j] = if pos { v } else { 0.0 } + ee[j];
-                bp[j] = if pos { b } else { 0 };
+            let (pm_, pi_, pd_) = (pm[k + 1..].as_ptr(), pi[k + 1..].as_ptr(), pd[k + 1..].as_ptr());
+            let (tmm, tim, tdm) = (t_mm[c - 2..].as_ptr(), t_im[c - 2..].as_ptr(), t_dm[c - 2..].as_ptr());
+            let (ee, out) = (e[c - 1..c - 1 + len].as_ptr(), cm[k + 1..k + 1 + len].as_mut_ptr());
+            let bp = row.add(k);
+            let mut j = 0;
+            while j + V::N <= len {
+                let s1 = V::ld(pm_.add(j)).add(V::ld(tmm.add(j)));
+                let s2 = V::ld(pi_.add(j)).add(V::ld(tim.add(j)));
+                let s3 = V::ld(pd_.add(j)).add(V::ld(tdm.add(j)));
+                let m2 = s2.gt(s1);
+                let v12 = s1.mx(s2);
+                let m3 = s3.gt(v12);
+                let v = v12.mx(s3);
+                let code = V::sel(m3, three, V::sel(m2, two, one));
+                V::sel(v.gt(zero), code, zbits).st(bp.add(j));
+                v.mx(zero).add(V::ld(ee.add(j))).st(out.add(j));
+                j += V::N;
+            }
+            while j < len {
+                let (s1, s2, s3) = (*pm_.add(j) + *tmm.add(j), *pi_.add(j) + *tim.add(j), *pd_.add(j) + *tdm.add(j));
+                let v12 = fmax(s1, s2);
+                let code = if s3 > v12 { 3u32 } else if s2 > s1 { 2 } else { 1 };
+                let v = fmax(v12, s3);
+                *bp.add(j) = f32::from_bits(if v > 0.0 { code } else { 0 });
+                *out.add(j) = fmax(v, 0.0) + *ee.add(j);
+                j += 1;
             }
         }
-        // insert after column c (not the last): last row's cell k + 1 (column c)
         let k_ins = if col(k_hi) == cols { k_hi as i64 - 1 } else { k_hi as i64 };
         if k_ins >= k_lo as i64 {
             let (k, len) = (k_lo, (k_ins - k_lo as i64 + 1) as usize);
             let c = col(k);
-            let (pm_, pi_) = (&pm[k + 2..k + 2 + len], &pi[k + 2..k + 2 + len]);
-            let (tmi, tii) = (&t_mi[c - 1..c - 1 + len], &t_ii[c - 1..c - 1 + len]);
-            let (out, bp) = (&mut ci[k + 1..k + 1 + len], &mut row[k..k + len]);
-            for j in 0..len {
-                let (y0, y1) = (pm_[j] + tmi[j], pi_[j] + tii[j]);
-                out[j] = if y1 > y0 { y1 } else { y0 };
-                bp[j] |= if y1 > y0 { 4 } else { 0 };
+            let (pm_, pi_) = (pm[k + 2..k + 2 + len].as_ptr(), pi[k + 2..k + 2 + len].as_ptr());
+            let (tmi, tii) = (t_mi[c - 1..c - 1 + len].as_ptr(), t_ii[c - 1..c - 1 + len].as_ptr());
+            let (out, bp) = (ci[k + 1..k + 1 + len].as_mut_ptr(), row.add(k));
+            let mut j = 0;
+            while j + V::N <= len {
+                let (y0, y1) = (V::ld(pm_.add(j)).add(V::ld(tmi.add(j))), V::ld(pi_.add(j)).add(V::ld(tii.add(j))));
+                y0.mx(y1).st(out.add(j));
+                V::ld(bp.add(j)).or(V::sel(y1.gt(y0), ins_bit, zbits)).st(bp.add(j));
+                j += V::N;
+            }
+            while j < len {
+                let (y0, y1) = (*pm_.add(j) + *tmi.add(j), *pi_.add(j) + *tii.add(j));
+                *out.add(j) = fmax(y0, y1);
+                if y1 > y0 {
+                    *bp.add(j) = f32::from_bits((*bp.add(j)).to_bits() | 16);
+                }
+                j += 1;
             }
         }
-        // delete: this row's cell k - 1 (column c - 1)
-        for k in k_lo.max(if col(k_lo) == 1 { k_lo + 1 } else { k_lo })..=k_hi {
-            let c = col(k);
-            let (y0, y1) = (cm[k] + t_md[c - 2], cd[k] + t_dd[c - 2]);
-            cd[k + 1] = if y1 > y0 { y1 } else { y0 };
-            row[k] |= if y1 > y0 { 8 } else { 0 };
+        // deletes as viterbi_score's prefix max; from a delete where the running max was not renewed at the cell before
+        if k_hi > k_lo {
+            let (len, c) = (k_hi - k_lo, col(k_lo));
+            let (mm, tmd, p) = (cm[k_lo + 1..].as_ptr(), t_md[c - 1..].as_ptr(), sdd[c..].as_ptr());
+            let (out, bp) = (cd[k_lo + 2..k_lo + 2 + len].as_mut_ptr(), row.add(k_lo + 1));
+            let mut carry = V::splat(NEG);
+            let mut j = 0;
+            while j + V::N <= len {
+                let pv = V::ld(p.add(j));
+                let open = V::ld(mm.add(j)).add(V::ld(tmd.add(j))).sub(pv);
+                let x = open.prefix_max().mx(carry);
+                x.add(pv).st(out.add(j));
+                V::ld(bp.add(j)).or(V::sel(x.gt(open), del_bit, zbits)).st(bp.add(j));
+                carry = x.last();
+                j += V::N;
+            }
+            let mut lanes = [NEG; 16];
+            carry.st(lanes.as_mut_ptr());
+            let mut run = lanes[0];
+            while j < len {
+                let open = *mm.add(j) + *tmd.add(j) - *p.add(j);
+                if run > open {
+                    *bp.add(j) = f32::from_bits((*bp.add(j)).to_bits() | 256);
+                } else {
+                    run = open;
+                }
+                *out.add(j) = run + *p.add(j);
+                j += 1;
+            }
         }
         for k in k_lo..=k_hi {
             if cm[k + 1] > best {
@@ -508,11 +604,11 @@ fn viterbi_path(p7: &Plan7, a: usize, cols: usize, f: &[u8], d_lo: i64, d_hi: i6
     // traceback: 0 M, 1 I, 2 D
     let (mut i, mut k, mut st) = (at.0, at.1, 0u8);
     loop {
-        let bits = buf.bp[(i - i0) * w + k];
+        let code = buf.bp32[(i - i0) * w + k];
         match st {
             0 => {
                 buf.path.push(((i as i64 + d_lo + k as i64) as u32, i as u32));
-                let from = bits & 3;
+                let from = (code & 3) as u8;
                 if from == 0 || i == i0 {
                     break;
                 }
@@ -520,12 +616,12 @@ fn viterbi_path(p7: &Plan7, a: usize, cols: usize, f: &[u8], d_lo: i64, d_hi: i6
                 st = from - 1;
             }
             1 => {
-                st = if bits & 4 != 0 { 1 } else { 0 };
+                st = if code & 16 != 0 { 1 } else { 0 };
                 i -= 1;
                 k += 1;
             }
             _ => {
-                st = if bits & 8 != 0 { 2 } else { 0 };
+                st = if code & 256 != 0 { 2 } else { 0 };
                 k -= 1;
             }
         }
@@ -533,6 +629,323 @@ fn viterbi_path(p7: &Plan7, a: usize, cols: usize, f: &[u8], d_lo: i64, d_hi: i6
     buf.path.reverse();
     let (first, last) = (buf.path[0].1, buf.path[buf.path.len() - 1].1);
     (best, first + 1, last + 1)
+}
+
+/// What viterbi_score needs of a SIMD register: lanes of f32.
+trait F32s: Copy {
+    const N: usize;
+    unsafe fn ld(p: *const f32) -> Self;
+    unsafe fn st(self, p: *mut f32);
+    unsafe fn add(self, o: Self) -> Self;
+    unsafe fn mx(self, o: Self) -> Self;
+    unsafe fn splat(x: f32) -> Self;
+    unsafe fn sub(self, o: Self) -> Self;
+    /// Each lane the max of itself and the lanes below it.
+    unsafe fn prefix_max(self) -> Self;
+    /// The last lane in every lane.
+    unsafe fn last(self) -> Self;
+    /// All bits set in the lanes where self > o.
+    unsafe fn gt(self, o: Self) -> Self;
+    /// Bitwise: where m is set, a, else b.
+    unsafe fn sel(m: Self, a: Self, b: Self) -> Self;
+    unsafe fn or(self, o: Self) -> Self;
+}
+#[derive(Clone, Copy)]
+struct F1(f32);
+impl F32s for F1 {
+    const N: usize = 1;
+    #[inline(always)]
+    unsafe fn ld(p: *const f32) -> Self { F1(*p) }
+    #[inline(always)]
+    unsafe fn st(self, p: *mut f32) { *p = self.0 }
+    #[inline(always)]
+    unsafe fn add(self, o: Self) -> Self { F1(self.0 + o.0) }
+    #[inline(always)]
+    unsafe fn mx(self, o: Self) -> Self { F1(fmax(self.0, o.0)) }
+    #[inline(always)]
+    unsafe fn splat(x: f32) -> Self { F1(x) }
+    #[inline(always)]
+    unsafe fn sub(self, o: Self) -> Self { F1(self.0 - o.0) }
+    #[inline(always)]
+    unsafe fn prefix_max(self) -> Self { self }
+    #[inline(always)]
+    unsafe fn last(self) -> Self { self }
+    #[inline(always)]
+    unsafe fn gt(self, o: Self) -> Self { F1(f32::from_bits(if self.0 > o.0 { u32::MAX } else { 0 })) }
+    #[inline(always)]
+    unsafe fn sel(m: Self, a: Self, b: Self) -> Self { F1(f32::from_bits((m.0.to_bits() & a.0.to_bits()) | (!m.0.to_bits() & b.0.to_bits()))) }
+    #[inline(always)]
+    unsafe fn or(self, o: Self) -> Self { F1(f32::from_bits(self.0.to_bits() | o.0.to_bits())) }
+}
+#[cfg(target_arch = "aarch64")]
+impl F32s for std::arch::aarch64::float32x4_t {
+    const N: usize = 4;
+    #[inline(always)]
+    unsafe fn ld(p: *const f32) -> Self { std::arch::aarch64::vld1q_f32(p) }
+    #[inline(always)]
+    unsafe fn st(self, p: *mut f32) { std::arch::aarch64::vst1q_f32(p, self) }
+    #[inline(always)]
+    unsafe fn add(self, o: Self) -> Self { std::arch::aarch64::vaddq_f32(self, o) }
+    #[inline(always)]
+    unsafe fn mx(self, o: Self) -> Self { std::arch::aarch64::vmaxq_f32(self, o) }
+    #[inline(always)]
+    unsafe fn splat(x: f32) -> Self { std::arch::aarch64::vdupq_n_f32(x) }
+    #[inline(always)]
+    unsafe fn sub(self, o: Self) -> Self { std::arch::aarch64::vsubq_f32(self, o) }
+    #[inline(always)]
+    unsafe fn prefix_max(self) -> Self {
+        use std::arch::aarch64::*;
+        let neg = vdupq_n_f32(-1e30);
+        let x = vmaxq_f32(self, vextq_f32::<3>(neg, self));
+        vmaxq_f32(x, vextq_f32::<2>(neg, x))
+    }
+    #[inline(always)]
+    unsafe fn last(self) -> Self { std::arch::aarch64::vdupq_laneq_f32::<3>(self) }
+    #[inline(always)]
+    unsafe fn gt(self, o: Self) -> Self { std::arch::aarch64::vreinterpretq_f32_u32(std::arch::aarch64::vcgtq_f32(self, o)) }
+    #[inline(always)]
+    unsafe fn sel(m: Self, a: Self, b: Self) -> Self {
+        use std::arch::aarch64::*;
+        vbslq_f32(vreinterpretq_u32_f32(m), a, b)
+    }
+    #[inline(always)]
+    unsafe fn or(self, o: Self) -> Self {
+        use std::arch::aarch64::*;
+        vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(self), vreinterpretq_u32_f32(o)))
+    }
+}
+#[cfg(target_arch = "x86_64")]
+impl F32s for std::arch::x86_64::__m128 {
+    const N: usize = 4;
+    #[inline(always)]
+    unsafe fn ld(p: *const f32) -> Self { std::arch::x86_64::_mm_loadu_ps(p) }
+    #[inline(always)]
+    unsafe fn st(self, p: *mut f32) { std::arch::x86_64::_mm_storeu_ps(p, self) }
+    #[inline(always)]
+    unsafe fn add(self, o: Self) -> Self { std::arch::x86_64::_mm_add_ps(self, o) }
+    #[inline(always)]
+    unsafe fn mx(self, o: Self) -> Self { std::arch::x86_64::_mm_max_ps(self, o) }
+    #[inline(always)]
+    unsafe fn splat(x: f32) -> Self { std::arch::x86_64::_mm_set1_ps(x) }
+    #[inline(always)]
+    unsafe fn sub(self, o: Self) -> Self { std::arch::x86_64::_mm_sub_ps(self, o) }
+    #[inline(always)]
+    unsafe fn prefix_max(self) -> Self {
+        use std::arch::x86_64::*;
+        let neg = _mm_set1_ps(-1e30);
+        // lanes up by one and two (SSE2 byte shifts), the vacated lanes from neg
+        let up = |x: __m128, n: i32| -> __m128 {
+            let s = if n == 1 { _mm_slli_si128::<4>(_mm_castps_si128(x)) } else { _mm_slli_si128::<8>(_mm_castps_si128(x)) };
+            let m = if n == 1 { _mm_set_epi32(0, 0, 0, -1) } else { _mm_set_epi32(0, 0, -1, -1) };
+            _mm_or_ps(_mm_castsi128_ps(s), _mm_and_ps(neg, _mm_castsi128_ps(m)))
+        };
+        let x = _mm_max_ps(self, up(self, 1));
+        _mm_max_ps(x, up(x, 2))
+    }
+    #[inline(always)]
+    unsafe fn last(self) -> Self { std::arch::x86_64::_mm_shuffle_ps::<0xFF>(self, self) }
+    #[inline(always)]
+    unsafe fn gt(self, o: Self) -> Self { std::arch::x86_64::_mm_cmpgt_ps(self, o) }
+    #[inline(always)]
+    unsafe fn sel(m: Self, a: Self, b: Self) -> Self {
+        use std::arch::x86_64::*;
+        _mm_or_ps(_mm_and_ps(m, a), _mm_andnot_ps(m, b))
+    }
+    #[inline(always)]
+    unsafe fn or(self, o: Self) -> Self { std::arch::x86_64::_mm_or_ps(self, o) }
+}
+#[cfg(target_arch = "x86_64")]
+impl F32s for std::arch::x86_64::__m256 {
+    const N: usize = 8;
+    #[inline(always)]
+    unsafe fn ld(p: *const f32) -> Self { std::arch::x86_64::_mm256_loadu_ps(p) }
+    #[inline(always)]
+    unsafe fn st(self, p: *mut f32) { std::arch::x86_64::_mm256_storeu_ps(p, self) }
+    #[inline(always)]
+    unsafe fn add(self, o: Self) -> Self { std::arch::x86_64::_mm256_add_ps(self, o) }
+    #[inline(always)]
+    unsafe fn mx(self, o: Self) -> Self { std::arch::x86_64::_mm256_max_ps(self, o) }
+    #[inline(always)]
+    unsafe fn splat(x: f32) -> Self { std::arch::x86_64::_mm256_set1_ps(x) }
+    #[inline(always)]
+    unsafe fn sub(self, o: Self) -> Self { std::arch::x86_64::_mm256_sub_ps(self, o) }
+    #[inline(always)]
+    unsafe fn prefix_max(self) -> Self {
+        use std::arch::x86_64::*;
+        let neg = _mm256_set1_ps(-1e30);
+        let x = _mm256_max_ps(self, _mm256_blend_ps::<0b0000_0001>(_mm256_permutevar8x32_ps(self, _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6)), neg));
+        let x = _mm256_max_ps(x, _mm256_blend_ps::<0b0000_0011>(_mm256_permutevar8x32_ps(x, _mm256_setr_epi32(0, 0, 0, 1, 2, 3, 4, 5)), neg));
+        _mm256_max_ps(x, _mm256_blend_ps::<0b0000_1111>(_mm256_permutevar8x32_ps(x, _mm256_setr_epi32(0, 0, 0, 0, 0, 1, 2, 3)), neg))
+    }
+    #[inline(always)]
+    unsafe fn last(self) -> Self { std::arch::x86_64::_mm256_permutevar8x32_ps(self, std::arch::x86_64::_mm256_set1_epi32(7)) }
+    #[inline(always)]
+    unsafe fn gt(self, o: Self) -> Self { std::arch::x86_64::_mm256_cmp_ps::<{ std::arch::x86_64::_CMP_GT_OQ }>(self, o) }
+    #[inline(always)]
+    unsafe fn sel(m: Self, a: Self, b: Self) -> Self { std::arch::x86_64::_mm256_blendv_ps(b, a, m) }
+    #[inline(always)]
+    unsafe fn or(self, o: Self) -> Self { std::arch::x86_64::_mm256_or_ps(self, o) }
+}
+
+/// viterbi_path's score alone, with the best cell's residue (0-based; none for 0): no backpointers, so a row's match
+/// and insert passes run in SIMD lanes (NEON 4, AVX2 8, else SSE 4), deletes as a prefix max.
+fn viterbi_score(p7: &Plan7, a: usize, cols: usize, f: &[u8], d_lo: i64, d_hi: i64, rows: (usize, usize), buf: &mut VitBuf) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is part of aarch64; the passes load and store inside the slices they are given
+    return unsafe { viterbi_score_v::<std::arch::aarch64::float32x4_t>(p7, a, cols, f, d_lo, d_hi, rows, buf) };
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        unsafe fn avx2(p7: &Plan7, a: usize, cols: usize, f: &[u8], d_lo: i64, d_hi: i64, rows: (usize, usize), buf: &mut VitBuf) -> f32 {
+            viterbi_score_v::<std::arch::x86_64::__m256>(p7, a, cols, f, d_lo, d_hi, rows, buf)
+        }
+        // SAFETY: AVX2 is checked; SSE is part of x86_64
+        return unsafe {
+            if is_x86_feature_detected!("avx2") {
+                avx2(p7, a, cols, f, d_lo, d_hi, rows, buf)
+            } else {
+                viterbi_score_v::<std::arch::x86_64::__m128>(p7, a, cols, f, d_lo, d_hi, rows, buf)
+            }
+        };
+    }
+    #[allow(unreachable_code)]
+    unsafe {
+        viterbi_score_v::<F1>(p7, a, cols, f, d_lo, d_hi, rows, buf)
+    }
+}
+
+#[inline(always)]
+unsafe fn viterbi_score_v<V: F32s>(p7: &Plan7, a: usize, cols: usize, f: &[u8], d_lo: i64, d_hi: i64, rows: (usize, usize), buf: &mut VitBuf) -> f32 {
+    const NEG: f32 = -1e30;
+    let w = (d_hi - d_lo + 1) as usize;
+    let (i0, i1) = ((-d_hi).max(rows.0 as i64), (f.len() as i64 - 1).min(cols as i64 - 1 - d_lo).min(rows.1.min(i64::MAX as usize) as i64));
+    if i0 > i1 || w == 0 {
+        return 0.0;
+    }
+    let (i0, i1) = (i0 as usize, i1 as usize);
+    let n = w + 2;
+    buf.rows.clear();
+    buf.rows.resize(6 * n, NEG);
+    buf.cells += ((i1 - i0 + 1) * w) as u64;
+    let tot = p7.total;
+    let tr = |ty: usize| &p7.trt[ty * tot + a..ty * tot + a + cols];
+    let (t_mm, t_im, t_dm, t_mi, t_ii, t_md) = (tr(MM), tr(IM), tr(DM), tr(MI), tr(II), tr(MD));
+    let lot = &p7.lot[21 * a..21 * a + 21 * cols];
+    let sdd = &p7.sdd[a..a + cols];
+    let mut best = V::splat(NEG);
+    let mut best1 = NEG;
+    let zero = V::splat(0.0);
+    for i in i0..=i1 {
+        let (lo_half, hi_half) = buf.rows.split_at_mut(3 * n);
+        let (pr, cr) = if (i - i0) % 2 == 0 { (&*hi_half, lo_half) } else { (&*lo_half, hi_half) };
+        let (pm, pi, pd) = (&pr[..n], &pr[n..2 * n], &pr[2 * n..]);
+        let (cm, rest) = cr.split_at_mut(n);
+        let (ci, cd) = rest.split_at_mut(n);
+        let c0 = i as i64 + d_lo + 1;
+        let k_lo = (1 - c0).max(0) as usize;
+        let k_hi = (cols as i64 - c0).min(w as i64 - 1) as usize;
+        if k_lo > k_hi {
+            cm.fill(NEG);
+            ci.fill(NEG);
+            cd.fill(NEG);
+            continue;
+        }
+        // only the cells this row leaves alone: outside its band cells (the model's ends), the insert after the
+        // last column and the first cell's delete
+        for x in [&mut *cm, &mut *ci, &mut *cd] {
+            x[1..k_lo + 1].fill(NEG);
+            x[k_hi + 2..n - 1].fill(NEG);
+        }
+        ci[k_hi + 1] = NEG;
+        cd[k_lo + 1] = NEG;
+        let e = &lot[f[i] as usize * cols..(f[i] as usize + 1) * cols];
+        let col = |k: usize| (c0 + k as i64) as usize;
+        let mut k = k_lo;
+        if col(k) == 1 {
+            cm[k + 1] = e[0];
+            best1 = fmax(best1, e[0]);
+            k += 1;
+        }
+        if k <= k_hi {
+            let (len, c) = (k_hi - k + 1, col(k));
+            let (pm_, pi_, pd_) = (pm[k + 1..].as_ptr(), pi[k + 1..].as_ptr(), pd[k + 1..].as_ptr());
+            let (tmm, tim, tdm) = (t_mm[c - 2..].as_ptr(), t_im[c - 2..].as_ptr(), t_dm[c - 2..].as_ptr());
+            let (ee, out) = (e[c - 1..c - 1 + len].as_ptr(), cm[k + 1..k + 1 + len].as_mut_ptr());
+            let mut j = 0;
+            while j + V::N <= len {
+                let v = V::ld(pm_.add(j)).add(V::ld(tmm.add(j))).mx(V::ld(pi_.add(j)).add(V::ld(tim.add(j))))
+                    .mx(V::ld(pd_.add(j)).add(V::ld(tdm.add(j)))).mx(zero).add(V::ld(ee.add(j)));
+                v.st(out.add(j));
+                best = best.mx(v);
+                j += V::N;
+            }
+            while j < len {
+                let v = fmax(fmax(fmax(*pm_.add(j) + *tmm.add(j), *pi_.add(j) + *tim.add(j)), *pd_.add(j) + *tdm.add(j)), 0.0) + *ee.add(j);
+                *out.add(j) = v;
+                best1 = fmax(best1, v);
+                j += 1;
+            }
+        }
+        let k_ins = if col(k_hi) == cols { k_hi as i64 - 1 } else { k_hi as i64 };
+        if k_ins >= k_lo as i64 {
+            let (k, len) = (k_lo, (k_ins - k_lo as i64 + 1) as usize);
+            let c = col(k);
+            let (pm_, pi_) = (pm[k + 2..k + 2 + len].as_ptr(), pi[k + 2..k + 2 + len].as_ptr());
+            let (tmi, tii) = (t_mi[c - 1..c - 1 + len].as_ptr(), t_ii[c - 1..c - 1 + len].as_ptr());
+            let out = ci[k + 1..k + 1 + len].as_mut_ptr();
+            let mut j = 0;
+            while j + V::N <= len {
+                V::ld(pm_.add(j)).add(V::ld(tmi.add(j))).mx(V::ld(pi_.add(j)).add(V::ld(tii.add(j)))).st(out.add(j));
+                j += V::N;
+            }
+            while j < len {
+                *out.add(j) = fmax(*pm_.add(j) + *tmi.add(j), *pi_.add(j) + *tii.add(j));
+                j += 1;
+            }
+        }
+        // deletes as a prefix max: with P(c) the D -> D sum over columns 1..=c (sdd[c]),
+        // D(c + 1) = P(c) + max over j <= c of M(j) + MD(j) - P(j), so the row's serial chain is one max a cell
+        // deletes as a prefix max: with P(c) the D -> D sum over columns 1..=c (sdd[c]),
+        // D(c + 1) = P(c) + max over j <= c of M(j) + MD(j) - P(j); the max runs in lanes (shifts within a vector,
+        // a carry between them), so the row's serial chain is a few operations a vector, not one a cell
+        if k_hi > k_lo {
+            let (len, c) = (k_hi - k_lo, col(k_lo)); // openings from cells k_lo..k_hi - 1 (columns c..)
+            let (mm, tmd, p) = (cm[k_lo + 1..].as_ptr(), t_md[c - 1..].as_ptr(), sdd[c..].as_ptr());
+            let out = cd[k_lo + 2..k_lo + 2 + len].as_mut_ptr();
+            let mut carry = V::splat(NEG);
+            let mut j = 0;
+            while j + V::N <= len {
+                let pv = V::ld(p.add(j));
+                let x = V::ld(mm.add(j)).add(V::ld(tmd.add(j))).sub(pv).prefix_max().mx(carry);
+                x.add(pv).st(out.add(j));
+                carry = x.last();
+                j += V::N;
+            }
+            let mut lanes = [NEG; 16];
+            carry.st(lanes.as_mut_ptr());
+            let mut run = lanes[0];
+            while j < len {
+                run = fmax(run, *mm.add(j) + *tmd.add(j) - *p.add(j));
+                *out.add(j) = run + *p.add(j);
+                j += 1;
+            }
+        }
+    }
+    let mut lanes = [NEG; 16];
+    best.st(lanes.as_mut_ptr());
+    lanes[..V::N].iter().fold(best1, |b, &x| fmax(b, x)).max(0.0)
+}
+
+/// The Viterbi call (FILTER_VITERBI_CAL): log10 E of a Viterbi path of v bits (no entry or length terms) aligning
+/// `aligned` residues, as HMMER scores it (local entry 2 / (M (M + 1)); N and C emit the other residues at L / (L + 3),
+/// N -> B and C -> T 3 / (L + 3), E -> C 1/2; against the null model) with the profile's Viterbi mu and lambda over z.
+fn viterbi_log10_e(v: f32, m: usize, l: usize, aligned: usize, mu: f64, lambda: f64, z: f64) -> f64 {
+    let (mm, ll, al) = (m as f64, l as f64, aligned.min(l) as f64);
+    let length = (ll - al) * (ll / (ll + 3.0)).log2() + 2.0 * (3.0 / (ll + 3.0)).log2() - 1.0
+        - (ll * (ll / (ll + 1.0)).log2() + (1.0 / (ll + 1.0)).log2());
+    let s = v as f64 + (2.0 / (mm * (mm + 1.0))).log2() + length;
+    let x = (-lambda * (s - mu)).clamp(-700.0, 50.0);
+    z.log10() + (-(-x.exp()).exp_m1()).max(1e-300).log10()
 }
 
 /// What the gapped bound needs of a SIMD register: LANES signed bytes.
@@ -1690,9 +2103,19 @@ fn join_with<const PER_ORF: bool>(pf: &Pfam, ti: &TileIndex, path: &str, bar: f3
     // the bar +- FILTER_VBAND (15). For callers that decide without HMMER from a calibrated score.
     let plan7: Option<Plan7> = std::env::var("FILTER_VITERBI").ok().map(|p| Plan7::new(pf, &p));
     let vband: i64 = std::env::var("FILTER_VBAND").map_or(15, |v| v.parse().unwrap());
-    // FILTER_VHULL=D: only the pair's diagonals within D of its best gapped score's diagonal widen the band (scattered
-    // seeds of repeats made it about 70 diagonals wide on average); unset, all of them
-    let vhull: i64 = std::env::var("FILTER_VHULL").map_or(i64::MAX / 4, |v| v.parse().unwrap());
+    // FILTER_VITERBI_CAL=path ("mu lambda" a model, its Viterbi calibration), FILTER_VITERBI_Z (proteins searched),
+    // FILTER_VITERBI_E (1e-3) and FILTER_VITERBI_MARGIN (orders of magnitude, 2): the call is made here, and a fifth
+    // column added: 1 a hit (E under the cut by the margin), -1 a miss (over it by as much), 0 for HMMER. The SIMD
+    // score decides a miss with the alignment's length at its most favourable, so only the others need the path.
+    let vcal: Option<(Vec<(f64, f64)>, f64, f64, f64)> = std::env::var("FILTER_VITERBI_CAL").ok().map(|p| {
+        let cal: Vec<(f64, f64)> = fs::read_to_string(p).unwrap().lines().map(|l| {
+            let mut it = l.split_whitespace().map(|x| x.parse::<f64>().unwrap());
+            (it.next().unwrap(), it.next().unwrap())
+        }).collect();
+        assert_eq!(cal.len(), pf.models(), "FILTER_VITERBI_CAL must hold a line per model");
+        let get = |k: &str, d: f64| std::env::var(k).map_or(d, |v| v.parse().unwrap());
+        (cal, get("FILTER_VITERBI_Z", 1e9), get("FILTER_VITERBI_E", 1e-3).log10(), get("FILTER_VITERBI_MARGIN", 2.0))
+    });
     let confident: Option<(Vec<f32>, Vec<f32>)> = std::env::var("FILTER_CONFIDENT").ok().map(|p| {
         let cut: Vec<f32> = fs::read_to_string(p).unwrap().lines().map(|l| l.trim().parse::<f32>().unwrap()).collect();
         assert_eq!(cut.len(), pf.models(), "FILTER_CONFIDENT must hold a line per model");
@@ -1882,11 +2305,10 @@ fn join_with<const PER_ORF: bool>(pf: &Pfam, ti: &TileIndex, path: &str, bar: f3
                 surv_ns.fetch_add(ts.elapsed().as_nanos() as u64, Relaxed);
                 let ts = Instant::now();
                 // FILTER_VITERBI: the hull of each pair's diagonals at the bar (consecutive in res), the Viterbi's band
-                let mut hull: std::collections::HashMap<(u32, u32), (i64, i64)> = Default::default();
+                let mut hull: std::collections::HashMap<(u32, u32), Vec<i64>> = Default::default();
                 if plan7.is_some() {
                     for &(o, m, _, d) in &res {
-                        let e = hull.entry((o, m)).or_insert((d, d));
-                        *e = (e.0.min(d), e.1.max(d));
+                        hull.entry((o, m)).or_default().push(d);
                     }
                 }
                 let mut vb = VitBuf::default();
@@ -1918,27 +2340,61 @@ fn join_with<const PER_ORF: bool>(pf: &Pfam, ti: &TileIndex, path: &str, bar: f3
                         // the Viterbi, for every pair but a confident one (already called)
                         let mut vit = String::new();
                         if let Some(p7) = plan7.as_ref().filter(|_| !conf.is_some_and(|c| c.0)) {
-                            let (h0, h1) = hull.get(&(o, m)).copied().unwrap_or((diag, diag));
-                            let (h0, h1) = (h0.max(diag - vhull), h1.min(diag + vhull));
-                            let (v, v0, v1) = viterbi_path(p7, a, cols, f, h0.min(diag) - vband, h1.max(diag) + vband, &mut vb);
+                            let ds: &[i64] = hull.get(&(o, m)).map_or(&[], |v| v.as_slice());
+                            // the band: all the pair's diagonals at the bar +- vband (narrowing it to those near the best
+                            // diagonal, or its rows to the diagonals' ungapped segments, lost hits for little time)
+                            let (h0, h1) = ds.iter().fold((diag, diag), |(x, y), &d| (x.min(d), y.max(d)));
+                            let (b0, b1) = (h0 - vband, h1 + vband);
+                            let rows = (0, usize::MAX);
                             use std::fmt::Write as _;
-                            write!(vit, "\t{v:.2}\t{v0}\t{v1}\t").unwrap();
-                            let mut run: Option<(u32, u32, u32)> = None;
-                            for &(c, r) in &vb.path {
-                                match &mut run {
-                                    Some((c0, r0, len)) if *c0 + *len == c && *r0 + *len == r => *len += 1,
-                                    _ => {
-                                        if let Some((c0, r0, len)) = run.replace((c, r, 1)) {
-                                            write!(vit, "{c0},{r0},{len};").unwrap();
+                            // the call here (FILTER_VITERBI_CAL): the SIMD score first; a miss even with the whole
+                            // protein aligned (the lowest E its score can have) needs no path
+                            // the call here (FILTER_VITERBI_CAL): the SIMD score first, then the E-value at the
+                            // alignment's most and least favourable lengths (the whole protein, none of it). A miss
+                            // or a pair for HMMER at both needs no path; a hit needs one for its windows, and a pair
+                            // the length could tip, for its exact length.
+                            let pre: Option<(f32, i8)> = vcal.as_ref().and_then(|(cal, z, cut, margin)| {
+                                let v = viterbi_score(p7, a, cols, f, b0, b1, rows, &mut vb);
+                                let (mu, lambda) = cal[m as usize];
+                                let e_best = viterbi_log10_e(v, cols, f.len(), f.len(), mu, lambda, *z);
+                                let e_worst = viterbi_log10_e(v, cols, f.len(), 0, mu, lambda, *z);
+                                if v <= 0.0 || e_best > cut + margin {
+                                    Some((v, -1))
+                                } else if e_best > cut - margin && e_worst <= cut + margin {
+                                    Some((v, 0))
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some((v, call)) = pre {
+                                write!(vit, "\t{v:.2}\t0\t0\t\t{call}").unwrap();
+                            } else {
+                                let (v, v0, v1) = viterbi_path(p7, a, cols, f, b0, b1, rows, &mut vb);
+                                write!(vit, "\t{v:.2}\t{v0}\t{v1}\t").unwrap();
+                                let mut run: Option<(u32, u32, u32)> = None;
+                                for &(c, r) in &vb.path {
+                                    match &mut run {
+                                        Some((c0, r0, len)) if *c0 + *len == c && *r0 + *len == r => *len += 1,
+                                        _ => {
+                                            if let Some((c0, r0, len)) = run.replace((c, r, 1)) {
+                                                write!(vit, "{c0},{r0},{len};").unwrap();
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            if let Some((c0, r0, len)) = run {
-                                write!(vit, "{c0},{r0},{len}").unwrap();
+                                if let Some((c0, r0, len)) = run {
+                                    write!(vit, "{c0},{r0},{len}").unwrap();
+                                }
+                                if let Some((cal, z, cut, margin)) = &vcal {
+                                    let (mu, lambda) = cal[m as usize];
+                                    let aligned = if v1 > 0 { (v1 - v0 + 1) as usize } else { 0 };
+                                    let e = viterbi_log10_e(v, cols, f.len(), aligned, mu, lambda, *z);
+                                    let call = if v > 0.0 && e <= cut - margin { 1 } else if e > cut + margin { -1 } else { 0 };
+                                    write!(vit, "\t{call}").unwrap();
+                                }
                             }
                         } else if plan7.is_some() {
-                            vit.push_str("\t0\t0\t0\t");
+                            vit.push_str(if vcal.is_some() { "\t0\t0\t0\t\t1" } else { "\t0\t0\t0\t" });
                         }
                         if let Some((ok, sc, s0, s1)) = conf {
                             if sc == 0.0 && !ok {
@@ -2681,7 +3137,17 @@ mod tests {
                 (pm, pi, pd) = (cm, ci, cd);
             }
             let mut vb = VitBuf::default();
-            let (v, v0, v1) = viterbi_path(&p7, 0, cols, &f, -(f.len() as i64), cols as i64, &mut vb);
+            let (d_lo, d_hi) = (-(f.len() as i64), cols as i64);
+            let vs = viterbi_score(&p7, 0, cols, &f, d_lo, d_hi, (0, usize::MAX), &mut vb);
+            assert!((vs - best.max(0.0)).abs() < 1e-3, "SIMD score {vs} {best}");
+            // and in a narrow band, the same as the path version's
+            let (vn, ..) = viterbi_path(&p7, 0, cols, &f, -3, 4, (0, usize::MAX), &mut vb);
+            let vsn = viterbi_score(&p7, 0, cols, &f, -3, 4, (0, usize::MAX), &mut vb);
+            assert!((vn - vsn).abs() < 1e-3, "band {vn} {vsn}");
+            // SAFETY: F1 is scalar
+            let (vs1, ..) = unsafe { viterbi_path_v::<F1>(&p7, 0, cols, &f, d_lo, d_hi, (0, usize::MAX), &mut vb) };
+            assert!((vs1 - best.max(0.0)).abs() < 1e-3, "scalar path {vs1} {best}");
+            let (v, v0, v1) = viterbi_path(&p7, 0, cols, &f, d_lo, d_hi, (0, usize::MAX), &mut vb);
             assert!((v - best.max(0.0)).abs() < 1e-3, "{v} {best}");
             if v > 0.0 {
                 let p = &vb.path;
