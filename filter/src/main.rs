@@ -305,6 +305,63 @@ fn gapped_band(lo: &[f32], a: usize, cols: usize, f: &[u8], d: i64, band: i64, h
     best
 }
 
+/// gapped_band()'s score with the residues (1-based, first and last) of its best alignment, for FILTER_SPAN: the same
+/// recurrence and band edges, with each cell's first residue carried along. Only for pairs that are written.
+fn band_span(lo: &[f32], a: usize, cols: usize, f: &[u8], d: i64, band: i64) -> (f32, u32, u32) {
+    let mut h = vec![0.0f32; cols + 2];
+    let mut del = vec![f32::NEG_INFINITY; cols + 2];
+    let (mut hs, mut ds) = (vec![0u32; cols + 2], vec![0u32; cols + 2]);
+    let (mut best, mut span) = (0.0f32, (0u32, 0u32));
+    for (i, &r) in f.iter().enumerate() {
+        let c_lo = (i as i64 + d - band + 1).max(1);
+        let c_hi = (i as i64 + d + band + 1).min(cols as i64);
+        if c_lo > c_hi {
+            continue;
+        }
+        let (c_lo, c_hi) = (c_lo as usize, c_hi as usize);
+        if c_hi as i64 != (i as i64 - 1) + d + band + 1 {
+            h[c_hi] = 0.0;
+        }
+        if (c_hi as i64) > (i as i64 - 1) + d + band + 1 || i == 0 {
+            del[c_hi] = f32::NEG_INFINITY;
+        }
+        let (mut diag, mut diag_s) = (h[c_lo - 1], hs[c_lo - 1]);
+        if c_lo as i64 - 1 < (i as i64 - 1) + d - band + 1 {
+            diag = 0.0;
+        }
+        let (mut m, mut m_s, mut ins, mut ins_s) = (0.0f32, 0u32, f32::NEG_INFINITY, 0u32);
+        for c in c_lo..=c_hi {
+            let (up, up_s) = (h[c], hs[c]);
+            let (dl, dl_s) = if up - GAP_OPEN >= del[c] - GAP_EXTEND { (up - GAP_OPEN, up_s) } else { (del[c] - GAP_EXTEND, ds[c]) };
+            (del[c], ds[c]) = (dl, dl_s);
+            (ins, ins_s) = if m - GAP_OPEN >= ins - GAP_EXTEND { (m - GAP_OPEN, m_s) } else { (ins - GAP_EXTEND, ins_s) };
+            let s = diag + lo[(a + c - 1) * 21 + r as usize];
+            // a match after an unaligned cell starts here
+            (m, m_s) = if s >= dl && s > 0.0 { (s, if diag > 0.0 { diag_s } else { i as u32 }) } else if dl > 0.0 { (dl, dl_s) } else { (0.0, 0) };
+            (diag, diag_s) = (up, up_s);
+            let (v, v_s) = if m >= ins { (m, m_s) } else { (ins, ins_s) };
+            (h[c], hs[c]) = (v, v_s);
+            if v > best {
+                (best, span) = (v, (v_s + 1, i as u32 + 1));
+            }
+        }
+    }
+    (best, span.0, span.1)
+}
+
+/// Confident mode's score of a pair: its gapped score g plus twice the log2 match-to-match transitions (tmm, a float
+/// a column) of the model columns its best banded alignment spans on diagonal d, with that alignment's first and last
+/// residue (1-based). Long alignments through gappy columns are what the gapped score overrates.
+fn confident_score(lo: &[f32], tmm: &[f32], a: usize, cols: usize, f: &[u8], d: i64, band: i64, g: f32) -> (f32, u32, u32) {
+    let (_, s0, s1) = band_span(lo, a, cols, f, d, band);
+    if s1 == 0 {
+        return (g, 0, 0);
+    }
+    let (c0, c1) = ((s0 as i64 - 1 + d).max(0), (s1 as i64 - 1 + d).min(cols as i64 - 1));
+    let t: f32 = (c0..=c1).map(|c| tmm[a + c as usize]).sum();
+    (g + 2.0 * t, s0, s1)
+}
+
 /// What the gapped bound needs of a SIMD register: LANES signed bytes.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 trait Bytes: Copy {
@@ -1446,6 +1503,22 @@ fn join_with<const PER_ORF: bool>(pf: &Pfam, ti: &TileIndex, path: &str, bar: f3
     let diagonals = std::env::var("FILTER_DIAGONALS").unwrap_or_default();
     let (all_diagonals, first_only) = (matches!(&diagonals[..], "all" | "any"), diagonals == "any");
     let covered_gate = (((bar - SLACK) * 4.0).floor().min(127.0) as i8).max(gate);
+    // FILTER_SPAN=1: text rows get three more columns, the first and last residue (1-based) of the gapped score's best
+    // alignment (band_span: rescored, once a written pair) and its diagonal (column - residue, 0-based)
+    let with_span = std::env::var("FILTER_SPAN").is_ok_and(|v| v == "1");
+    // Confident mode, off unless FILTER_CONFIDENT=cuts (a cut per model, one per line) and FILTER_TMM=path (f32, log2 of
+    // each column's match-to-match transition, the profile's column order). A written pair then has five more columns:
+    // confident (1/0), its confident score (gapped + 2 x the transitions under its alignment's columns), first and last
+    // residue and diagonal as FILTER_SPAN's. A pair at or above its model's cut is an obvious hit a caller may take
+    // without HMMER; a pair whose gapped score is under the cut is not rescored (its last four columns are 0).
+    let confident: Option<(Vec<f32>, Vec<f32>)> = std::env::var("FILTER_CONFIDENT").ok().map(|p| {
+        let cut: Vec<f32> = fs::read_to_string(p).unwrap().lines().map(|l| l.trim().parse::<f32>().unwrap()).collect();
+        assert_eq!(cut.len(), pf.models(), "FILTER_CONFIDENT must hold a line per model");
+        let b = fs::read(std::env::var("FILTER_TMM").expect("FILTER_CONFIDENT needs FILTER_TMM")).unwrap();
+        let tmm: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(tmm.len(), *pf.offs.last().unwrap() as usize, "FILTER_TMM: a float a column");
+        (cut, tmm)
+    });
     // FILTER_MIN_GAPPED=g: write only pairs whose gapped score is at least g (HMMER's bar), so pairs scored
     // at the diagonal bar but below the hand-off are not formatted and written (324 M rows at diagonal 17).
     // Half a printed digit lower, so a score that prints as g is kept and readers' cut on the text decides.
@@ -1625,18 +1698,41 @@ fn join_with<const PER_ORF: bool>(pf: &Pfam, ti: &TileIndex, path: &str, bar: f3
                 }
                 surv_ns.fetch_add(ts.elapsed().as_nanos() as u64, Relaxed);
                 let ts = Instant::now();
+                // FILTER_TRANS: the hull of each pair's diagonals at the bar (consecutive in res), the Viterbi's band
                 use std::io::Write;
                 let (mut text, mut n) = (Vec::<u8>::new(), 0u64);
-                // a pair's diagonals come one after the other, and it is written once, with its best scores
-                let mut pending: Option<(u32, u32, f32, f32)> = None;
-                let write = |text: &mut Vec<u8>, pair: Option<(u32, u32, f32, f32)>| {
-                    if let Some((o, m, d, g)) = pair {
+                // a pair's diagonals come one after the other, and it is written once, with its best scores and the
+                // diagonal of its best gapped score
+                let mut pending: Option<(u32, u32, f32, f32, i64)> = None;
+                let write = |text: &mut Vec<u8>, pair: Option<(u32, u32, f32, f32, i64)>| {
+                    if let Some((o, m, d, g, diag)) = pair {
                         if binary {
                             text.extend_from_slice(&o.to_le_bytes());
                             text.extend_from_slice(&m.to_le_bytes());
                             return;
                         }
-                        writeln!(text, "{}\t{m}\t{d:.2}\t{g:.2}", orfs.name(o as usize)).unwrap();
+                        let name = orfs.name(o as usize);
+                        if with_span || confident.is_some() {
+                            let (f, a) = (chunk[o as usize], pf.offs[m as usize] as usize);
+                            let cols = pf.offs[m as usize + 1] as usize - a;
+                            let w = band.unwrap_or((f.len() + cols) as i64);
+                            let Some((cut, tmm)) = &confident else {
+                                let (_, s0, s1) = band_span(&pf.lo, a, cols, f, diag, w);
+                                writeln!(text, "{name}\t{m}\t{d:.2}\t{g:.2}\t{s0}\t{s1}\t{diag}").unwrap();
+                                return;
+                            };
+                            // the confident score: gapped plus twice the match-to-match transitions (log2) of the
+                            // columns the alignment spans; never above gapped, so a pair under the cut skips the span
+                            if g < cut[m as usize] {
+                                writeln!(text, "{name}\t{m}\t{d:.2}\t{g:.2}\t0\t0\t0\t0\t0").unwrap();
+                                return;
+                            }
+                            let (sc, s0, s1) = confident_score(&pf.lo, tmm, a, cols, f, diag, w, g);
+                            let ok = (sc >= cut[m as usize]) as u8;
+                            writeln!(text, "{name}\t{m}\t{d:.2}\t{g:.2}\t{ok}\t{sc:.2}\t{s0}\t{s1}\t{diag}").unwrap();
+                        } else {
+                            writeln!(text, "{name}\t{m}\t{d:.2}\t{g:.2}").unwrap();
+                        }
                     }
                 };
                 for four in res.chunks(PAIRS) {
@@ -1677,8 +1773,13 @@ fn join_with<const PER_ORF: bool>(pf: &Pfam, ti: &TileIndex, path: &str, bar: f3
                                 work[o as usize].written += 1;
                             }
                             match &mut pending {
-                                Some(p) if p.0 == o && p.1 == m => (p.2, p.3) = (p.2.max(d), p.3.max(g)),
-                                _ => write(&mut text, pending.replace((o, m, d, g))),
+                                Some(p) if p.0 == o && p.1 == m => {
+                                    if g > p.3 {
+                                        (p.3, p.4) = (g, diag);
+                                    }
+                                    p.2 = p.2.max(d);
+                                }
+                                _ => write(&mut text, pending.replace((o, m, d, g, diag))),
                             }
                         }
                     }
@@ -2263,6 +2364,55 @@ mod tests {
         let rows: Vec<Vec<&str>> = out.lines().map(|l| l.split('\t').collect()).collect();
         assert_eq!(rows.iter().map(|r| r[0].to_string()).collect::<Vec<_>>(), at.map(|j| format!("at{j}")).to_vec());
         assert!(rows.iter().all(|r| r[1..] == rows[0][1..]), "{out}");
+    }
+
+    #[test]
+    fn band_span_scores_as_gapped_band_and_finds_the_domain() {
+        let mut x = 0x2545F4914F6CDD1Du64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let (mut h, mut del) = (vec![], vec![]);
+        for _ in 0..300 {
+            let cols = 20 + rnd(80) as usize;
+            let lo: Vec<f32> = (0..cols * 21).map(|_| rnd(130) as f32 / 10.0 - 8.0).collect();
+            let f: Vec<u8> = (0..10 + rnd(120)).map(|_| rnd(21) as u8).collect();
+            let d = rnd(cols as u64 + f.len() as u64) as i64 - f.len() as i64;
+            let band = 1 + rnd(16) as i64;
+            let g = gapped_band(&lo, 0, cols, &f, d, band, &mut h, &mut del);
+            let (s, s0, s1) = band_span(&lo, 0, cols, &f, d, band);
+            assert!((g - s).abs() < 1e-3, "{g} {s}");
+            assert!(s == 0.0 || (1 <= s0 && s0 <= s1 && s1 as usize <= f.len()));
+        }
+        let n = 60usize;
+        let lo: Vec<f32> = (0..n * 21).map(|i| if i % 21 == (i / 21) * 7 % 20 { 4.0 } else { -2.0 }).collect();
+        let w = A.iter().position(|&c| c == b'W').unwrap() as u8;
+        for j in [0usize, 5, 100] {
+            let mut f = vec![w; j];
+            f.extend((0..n).map(|c| A.iter().position(|&x| x == A[c * 7 % 20]).unwrap() as u8));
+            f.extend(vec![w; 30]);
+            let (s, s0, s1) = band_span(&lo, 0, n, &f, -(j as i64), 8);
+            assert_eq!((s0, s1), (j as u32 + 1, (j + n) as u32), "{s}");
+        }
+    }
+
+    #[test]
+    fn confident_score_charges_the_aligned_columns_transitions() {
+        let n = 60usize;
+        let lo: Vec<f32> = (0..n * 21).map(|i| if i % 21 == (i / 21) * 7 % 20 { 4.0 } else { -2.0 }).collect();
+        let w = A.iter().position(|&c| c == b'W').unwrap() as u8;
+        let mut f = vec![w; 10];
+        f.extend((0..n).map(|c| A.iter().position(|&x| x == A[c * 7 % 20]).unwrap() as u8));
+        f.extend(vec![w; 10]);
+        // columns 20..29 cost a bit each, the rest nothing
+        let tmm: Vec<f32> = (0..n).map(|c| if (20..30).contains(&c) { -1.0 } else { 0.0 }).collect();
+        let g = gapped_band(&lo, 0, n, &f, -10, 8, &mut vec![], &mut vec![]);
+        let (s, s0, s1) = confident_score(&lo, &tmm, 0, n, &f, -10, 8, g);
+        assert_eq!((s0, s1), (11, 70));
+        assert!((s - (g - 20.0)).abs() < 1e-4, "{s} {g}");
     }
 
     #[test]
